@@ -3,7 +3,7 @@ on:
   schedule:
     # Every 15 min, 04:00-18:59 UTC (~9:30 AM - 12:30 AM IST, cricket hours).
     # GitHub throttles frequent cron on free repos, so in practice this fires
-    # only a few times a day; it is a supplement, not guaranteed warmth.
+    # only a couple of times a day; it is a supplement, not guaranteed warmth.
     # Render free API sleeps after 15 min idle.
     # The free Appwrite project behind WicketX news pauses after a long idle
     # period (11 Nov, 25 Nov and 18 Dec 2026), so this touches it too.
@@ -13,18 +13,30 @@ jobs:
   ping:
     runs-on: ubuntu-latest
     env:
-      # Cloudflare fronts the API and answers 429 "Just a moment..." to curl's
-      # default user agent; a normal browser user agent is served.
+      # Cloudflare fronts the API and challenges default curl traffic, sometimes
+      # even with a browser user agent. A challenge is not an outage, so these
+      # steps report the status code and only fail on a real server error.
       UA: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36
     steps:
       - name: Ping API health and matches feed
         run: |
-          curl -fsS -A "$UA" --max-time 60 --retry 3 --retry-delay 10 --retry-all-errors https://wicketx-cricket-api.onrender.com/health
-          curl -fsS -A "$UA" --max-time 90 --retry 3 --retry-delay 10 --retry-all-errors 'https://wicketx-cricket-api.onrender.com/api/matches?details=false' -o /dev/null
+          for url in https://wicketx-cricket-api.onrender.com/health 'https://wicketx-cricket-api.onrender.com/api/matches?details=false'; do
+            code=$(curl -sS -A "$UA" -o /dev/null -m 90 -w '%{http_code}' --retry 2 --retry-delay 10 "$url" || echo 000)
+            echo "$url -> $code"
+            case "$code" in
+              429|403) echo "challenged by Cloudflare; not an outage" ;;
+              5*|000) echo "::error::$url failed with $code"; exit 1 ;;
+            esac
+          done
       - name: Ping Appwrite news function
         run: |
-          curl -fsS -A "$UA" --max-time 60 --retry 3 --retry-delay 10 --retry-all-errors \
+          code=$(curl -sS -A "$UA" -o /dev/null -m 60 -w '%{http_code}' --retry 2 --retry-delay 10 \
             -X POST 'https://fra.cloud.appwrite.io/v1/functions/6af4bc5d0007e0d29511/executions' \
             -H 'X-Appwrite-Project: 6ada539900103d47b12c' \
             -H 'Content-Type: application/json' \
-            --data '{"body":"{}","async":false,"path":"/news","method":"GET"}' -o /dev/null
+            --data '{"body":"{}","async":false,"path":"/news","method":"GET"}' || echo 000)
+          echo "appwrite news function -> $code"
+          case "$code" in
+            200|201|204|429|403) ;;
+            *) echo "::error::Appwrite news function failed with $code"; exit 1 ;;
+          esac
